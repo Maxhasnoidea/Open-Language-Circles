@@ -58,7 +58,7 @@ bool matchActive = false;
 float matchDistance = 100.0;        // 0 = dots touching, 100 = max apart
 bool matchMoment = false;           // true once dots have met at center
 uint32_t matchMomentTime = 0;
-const float MATCH_THRESHOLD = 5.0;
+const float MATCH_THRESHOLD = 20.0;
 uint32_t lastMatchSeen = 0;
 const uint32_t MATCH_TIMEOUT = 5000;  // stop match mode after 5s without a signal
 
@@ -122,7 +122,8 @@ void scan_callback(ble_gap_evt_adv_report_t* report) {
 
 void setup() {
   Serial.begin(115200);
-  while (!Serial) delay(100);
+  uint32_t t0 = millis();
+  while (!Serial && millis() - t0 < 2000) delay(100);
   delay(1000);
   
   Serial.println("\n\n========================================");
@@ -306,15 +307,44 @@ void processCommand(char* buf) {
     triggerVibration(cmd);
   } else if (cmd == 'C') {
     if (radarActive) stopRadar();
-    if (matchActive) stopMatch();
-    startGlow();
+    if (phoneDistanceMode) {
+      stopMatch();
+    } else {
+      if (matchActive) stopMatch();
+      phoneDistanceMode = true;
+      startMatch();
+      matchAutoAnimate = false;
+      sd_ble_gap_rssi_start(Bluefruit.connHandle(), 0, 0);
+    }
   } else if (cmd == 'M') {
     startMatch();
   } else if (cmd == 'X') {
     stopMatch();
+  } else if (cmd == 'Z') {
+    goToSleep();
   } else if (cmd >= '0' && cmd <= '9') {
     setMatchDistance((float)(cmd - '0') / 9.0 * 100.0);
   }
+}
+
+void goToSleep() {
+  Serial.println("Going to deep sleep... Press button A to wake.");
+  bleuart.print("Sleeping. Press button A to wake.\n");
+  delay(200);  // let BLE finish transmitting
+
+  stopRadar();
+  stopMatch();
+  glowing = false;
+  display.clearDisplay();
+  display.display();
+
+  Bluefruit.Scanner.stop();
+  Bluefruit.Advertising.stop();
+
+  // Configure button A as wakeup source (PULLUP pin goes LOW on press)
+  nrf_gpio_cfg_sense_input(BTN_A_PIN, NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_SENSE_LOW);
+
+  sd_power_system_off();  // device resets fully on wake
 }
 
 void readButtons() {
@@ -354,11 +384,17 @@ void readButtons() {
     btnC_pressed = true;
     lastCommand = 'C';
     lastCommandTime = millis();
+
+    bool wasRadarActive = radarActive;
     if (radarActive) stopRadar();
 
     if (phoneDistanceMode) {
       Serial.println("Button C pressed → Stop phone distance");
       stopMatch();
+    } else if (wasRadarActive) {
+      Serial.println("Button C pressed → Auto-match animation");
+      if (matchActive) stopMatch();
+      startMatch();  // matchAutoAnimate = true, dots drift toward center
     } else {
       Serial.println("Button C pressed → Phone distance mode");
       if (matchActive) stopMatch();
