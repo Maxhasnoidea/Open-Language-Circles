@@ -51,14 +51,29 @@ float RIPPLE_SPEED = 0.03;  // pixels per millisecond — increase for faster, d
 float rippleR[3];
 uint32_t rippleLastFrame = 0;
 
-// Match / proximity animation
-// Driven automatically by BLE RSSI: -30 dBm = touching, -100 dBm = far apart
+// RSSI calibration — measure real RSSI at your target distances (see the "Seen OLC device"
+// Serial log) and set these to match your environment; RSSI-to-distance varies a lot with
+// obstructions and being worn on the body, so these are a starting point, not a fixed truth.
+// RSSI_AT_TOUCH = signal strength at 0% distance (dots touching/matched).
+// RSSI_AT_FAR   = signal strength at 100% distance (dots at maximum separation).
+const float RSSI_AT_TOUCH = -70.0;
+const float RSSI_AT_FAR   = -94.0;
+
+// Maps a raw RSSI reading to a 0-100% distance using the calibration above.
+float rssiToDistance(int8_t rssi) {
+  float span = RSSI_AT_TOUCH - RSSI_AT_FAR;
+  return constrain((-(float)rssi + RSSI_AT_TOUCH) / span * 100.0f, 0.0f, 100.0f);
+}
+
+// Match / proximity animation — distance is driven automatically by BLE RSSI via rssiToDistance().
 // Manual override: send "M" to start, "X" to stop (useful when only one device available)
 bool matchActive = false;
-float matchDistance = 100.0;        // 0 = dots touching, 100 = max apart
+float matchDistance = 100;        // 0 = dots touching, 100 = max apart
 bool matchMoment = false;           // true once dots have met at center
 uint32_t matchMomentTime = 0;
-const float MATCH_THRESHOLD = 5.0;
+const float MATCH_THRESHOLD = 10; // distance % at which to trigger match moment (rings converge, vibration)
+const float MATCH_RELEASE_THRESHOLD = 25; // distance % at which a triggered match moment ends if the signal weakens
+const uint32_t MATCH_MOMENT_DURATION = 30000; // ms — max time to show the match-moment animation before reverting to distance dots
 uint32_t lastMatchSeen = 0;
 const uint32_t MATCH_TIMEOUT = 5000;  // stop match mode after 5s without a signal
 
@@ -68,6 +83,10 @@ uint32_t matchAnimLastFrame = 0;
 
 float inwardR[3];                   // radii for inward ripple at match moment
 uint32_t inwardLastFrame = 0;
+
+// Search mode — send "R" to show the ripple animation and wait for a matching Cue.
+// Reuses the ripple ring visuals; ends automatically once scan_callback finds a match.
+bool searchActive = false;
 
 // Button pins (using INPUT_PULLUP mode)
 #define BUTTON_A 9
@@ -100,21 +119,43 @@ uint8_t serialLineLen = 0;
 BLEUart bleuart;
 
 // Called for every advertising packet seen during scanning.
-// Checks for a matching Feather-Haptic device with the same language preference,
-// then maps RSSI to dot distance. -30 dBm = touching (0%), -100 dBm = far (100%).
+// Checks for a reciprocal language match with another Cue device — their teach
+// language must equal my learn language, and their learn language must equal my
+// teach language (e.g. DE-EN matches EN-DE) — then maps RSSI to dot distance.
+// -30 dBm = touching (0%), -100 dBm = far (100%).
 void scan_callback(ble_gap_evt_adv_report_t* report) {
+  // Ignore peers entirely on the idle preferences screen — matching only happens
+  // once search mode is started (button A / "R") or while already tracking a match.
+  if (!searchActive && !matchActive) {
+    Bluefruit.Scanner.resume();
+    return;
+  }
+
   uint8_t buf[8] = {0};
   uint8_t len = Bluefruit.Scanner.parseReportByType(
     report, BLE_GAP_AD_TYPE_MANUFACTURER_SPECIFIC_DATA, buf, sizeof(buf));
 
-  // Manufacturer data layout: [0xFF][0xFF][lang0][lang1]
-  // 0xFFFF is the OLC project identifier; lang bytes must match LANGUAGE_PREF
-  if (len >= 4 && buf[0] == 0xFF && buf[1] == 0xFF &&
-      buf[2] == LANGUAGE_PREF[0] && buf[3] == LANGUAGE_PREF[1]) {
-    int8_t rssi = report->rssi;
-    float dist = constrain(((float)(-rssi) - 30.0f) / 70.0f * 100.0f, 0.0f, 100.0f);
-    lastMatchSeen = millis();
-    setMatchDistance(dist);
+  // Manufacturer data layout: [0xFF][0xFF][their teach 0][their teach 1][their learn 0][their learn 1][their matchable]
+  // 0xFFFF is the OLC project identifier. The matchable flag is 1 only while that device is
+  // searching or already tracking a match — required in addition to our own gate above, so
+  // matching only happens when BOTH sides are actively searching, not just one.
+  if (len >= 7 && buf[0] == 0xFF && buf[1] == 0xFF) {
+    // Debug: log every OLC device seen, matched or not — helps diagnose one-sided match failures
+    Serial.print("Seen OLC device — teach=");
+    Serial.write(buf[2]); Serial.write(buf[3]);
+    Serial.print(" learn=");
+    Serial.write(buf[4]); Serial.write(buf[5]);
+    Serial.print(" matchable="); Serial.print(buf[6]);
+    Serial.print(" rssi="); Serial.println(report->rssi);
+
+    if (buf[6] == 1 &&
+        buf[2] == LANGUAGE_LEARN[0] && buf[3] == LANGUAGE_LEARN[1] &&
+        buf[4] == LANGUAGE_PREF[0]  && buf[5] == LANGUAGE_PREF[1]) {
+      int8_t rssi = report->rssi;
+      float dist = rssiToDistance(rssi);
+      lastMatchSeen = millis();
+      setMatchDistance(dist);
+    }
   }
 
   Bluefruit.Scanner.resume();
@@ -122,7 +163,8 @@ void scan_callback(ble_gap_evt_adv_report_t* report) {
 
 void setup() {
   Serial.begin(115200);
-  while (!Serial) delay(100);
+  uint32_t t0 = millis();
+  while (!Serial && millis() - t0 < 2000) delay(100);
   delay(1000);
   
   Serial.println("\n\n========================================");
@@ -176,8 +218,8 @@ void setup() {
   // Initialize Bluetooth
   Serial.println("Initializing BLE...");
   Bluefruit.begin();
-  Bluefruit.setTxPower(4);
-  Bluefruit.setName("Feather-Haptic");
+  Bluefruit.setTxPower(8);  // max TX power on nRF52840 — maximizes range
+  Bluefruit.setName("Cue 1");
   
   // Setup BLE UART service
   bleuart.begin();
@@ -187,20 +229,20 @@ void setup() {
 
   // Start BLE scanner — runs alongside advertising on nRF52840
   Bluefruit.Scanner.setRxCallback(scan_callback);
-  Bluefruit.Scanner.setInterval(160, 80);  // 100 ms interval, 50 ms window
+  Bluefruit.Scanner.setInterval(100, 100);  // continuous scanning — maximizes odds of catching the peer's advert while also advertising ourselves
   Bluefruit.Scanner.useActiveScan(false);  // manufacturer data is in adv packet, passive is enough
   Bluefruit.Scanner.start(0);             // scan indefinitely
   Serial.println("✓ BLE scanner running");
 
   Serial.println("\n========================================");
   Serial.println("ALL SYSTEMS READY!");
-  Serial.println("BLE Name: Feather-Haptic");
+  Serial.println("BLE Name: Cue 1");
   Serial.println("Language: " + String(LANGUAGE_PREF));
   Serial.println("\nControl methods:");
-  Serial.println("  Physical buttons: A, B, C");
-  Serial.println("  Bluetooth: Send A, B, or C");
-  Serial.println("  Serial: Type A, B, or C");
-  Serial.println("  Match mode auto-triggers on nearby device");
+  Serial.println("  Button A: start search (matching disabled until then)");
+  Serial.println("  Button B: back to preferences screen, stop searching/matching");
+  Serial.println("  Button C: sleep (wake with button A)");
+  Serial.println("  Bluetooth/Serial: Send A, B, C, or R");
   Serial.println("  Manual override: send M (start) or X (stop)");
   Serial.println("========================================\n");
 }
@@ -223,15 +265,17 @@ void loop() {
       int8_t rssi = 0;
       uint8_t ch_idx = 0;
       if (sd_ble_gap_rssi_get(Bluefruit.connHandle(), &rssi, &ch_idx) == NRF_SUCCESS && rssi != 0) {
-        float dist = constrain(((float)(-rssi) - 30.0f) / 70.0f * 100.0f, 0.0f, 100.0f);
+        float dist = rssiToDistance(rssi);
         setMatchDistance(dist);
       }
     }
   }
 
-  // Handle animations — priority: match > glow > radar
+  // Handle animations — priority: match > search > glow > radar
   if (matchActive) {
     displayMatch();
+  } else if (searchActive) {
+    displayRadar();
   } else if (glowing) {
     displayGlow();
   } else if (radarActive) {
@@ -270,7 +314,7 @@ void loop() {
   
   // Update display (suppressed when radar or glow is active)
   if (millis() - lastUpdate > 100) {
-    if (!glowing && !radarActive && !matchActive) {
+    if (!glowing && !radarActive && !matchActive && !searchActive) {
       updateDisplay();
     }
     lastUpdate = millis();
@@ -293,6 +337,8 @@ void processCommand(char* buf) {
     Serial.print(LANGUAGE_PREF); Serial.print(" - "); Serial.println(LANGUAGE_LEARN);
     bleuart.print("Preferences: ");
     bleuart.print(LANGUAGE_PREF); bleuart.print(" - "); bleuart.println(LANGUAGE_LEARN);
+
+    refreshAdvertising();  // broadcast reflects the new preferences
     return;
   }
 
@@ -306,15 +352,45 @@ void processCommand(char* buf) {
     triggerVibration(cmd);
   } else if (cmd == 'C') {
     if (radarActive) stopRadar();
-    if (matchActive) stopMatch();
-    startGlow();
+    if (phoneDistanceMode) {
+      stopMatch();
+    } else {
+      if (matchActive) stopMatch();
+      phoneDistanceMode = true;
+      startMatch();
+      matchAutoAnimate = false;
+      sd_ble_gap_rssi_start(Bluefruit.connHandle(), 0, 0);
+    }
+  } else if (cmd == 'R') {
+    triggerSearch();
   } else if (cmd == 'M') {
     startMatch();
   } else if (cmd == 'X') {
     stopMatch();
+    if (searchActive) stopSearch();
+  } else if (cmd == 'Z') {
+    goToSleep();
   } else if (cmd >= '0' && cmd <= '9') {
     setMatchDistance((float)(cmd - '0') / 9.0 * 100.0);
   }
+}
+
+void goToSleep() {
+  Serial.println("Going to deep sleep... Press button A to wake.");
+  bleuart.print("Sleeping. Press button A to wake.\n");
+  delay(200);  // let BLE finish transmitting
+
+  returnToIdle();
+  display.clearDisplay();
+  display.display();
+
+  Bluefruit.Scanner.stop();
+  Bluefruit.Advertising.stop();
+
+  // Configure button A as wakeup source (PULLUP pin goes LOW on press)
+  nrf_gpio_cfg_sense_input(BTN_A_PIN, NRF_GPIO_PIN_PULLUP, NRF_GPIO_PIN_SENSE_LOW);
+
+  sd_power_system_off();  // device resets fully on wake
 }
 
 void readButtons() {
@@ -323,15 +399,9 @@ void readButtons() {
     btnA_pressed = true;
     lastCommand = 'A';
     lastCommandTime = millis();
-    if (radarActive) {
-      Serial.println("Button A pressed → Stop Radar");
-      triggerVibration('A');
-      stopRadar();
-    } else {
-      Serial.println("Button A pressed → Click + Radar");
-      triggerVibration('A');
-      startRadar();
-    }
+    Serial.println("Button A pressed → Search mode");
+    triggerVibration('A');
+    triggerSearch();
   } else if (digitalRead(BTN_A_PIN) == HIGH) {
     btnA_pressed = false;
   }
@@ -341,9 +411,8 @@ void readButtons() {
     btnB_pressed = true;
     lastCommand = 'B';
     lastCommandTime = millis();
-    if (radarActive) stopRadar();
-    if (matchActive) stopMatch();
-    Serial.println("Button B pressed → Double Tap");
+    Serial.println("Button B pressed → Back to preferences screen");
+    returnToIdle();
     triggerVibration('B');
   } else if (digitalRead(BTN_B_PIN) == HIGH) {
     btnB_pressed = false;
@@ -354,19 +423,8 @@ void readButtons() {
     btnC_pressed = true;
     lastCommand = 'C';
     lastCommandTime = millis();
-    if (radarActive) stopRadar();
-
-    if (phoneDistanceMode) {
-      Serial.println("Button C pressed → Stop phone distance");
-      stopMatch();
-    } else {
-      Serial.println("Button C pressed → Phone distance mode");
-      if (matchActive) stopMatch();
-      phoneDistanceMode = true;
-      startMatch();
-      matchAutoAnimate = false;  // dots wait at edges for RSSI, no auto-drift
-      sd_ble_gap_rssi_start(Bluefruit.connHandle(), 0, 0);
-    }
+    Serial.println("Button C pressed → Sleep");
+    goToSleep();
   } else if (digitalRead(BTN_C_PIN) == HIGH) {
     btnC_pressed = false;
   }
@@ -420,6 +478,48 @@ void stopRadar() {
   display.display();
 }
 
+// Restarts advertising so the broadcast (language codes, matchable flag) reflects current state.
+void refreshAdvertising() {
+  Bluefruit.Advertising.stop();
+  Bluefruit.Advertising.clearData();
+  Bluefruit.ScanResponse.clearData();
+  startAdv();
+}
+
+void startSearch() {
+  Serial.println("Search mode started — looking for a matching Cue...");
+  bleuart.print("Searching for a matching Cue...\n");
+  searchActive = true;
+  rippleLastFrame = millis();
+  for (int i = 0; i < RIPPLE_COUNT; i++) {
+    rippleR[i] = (RIPPLE_MAX_R / RIPPLE_COUNT) * i;
+  }
+  refreshAdvertising();  // broadcast matchable=1
+}
+
+void stopSearch() {
+  searchActive = false;
+  display.clearDisplay();
+  display.display();
+  refreshAdvertising();  // broadcast matchable=0
+}
+
+// Stops any active animation and starts search mode — shared by the "R" BLE command and button A.
+void triggerSearch() {
+  if (radarActive) stopRadar();
+  if (glowing) glowing = false;
+  if (matchActive) stopMatch();
+  startSearch();
+}
+
+// Stops any active animation, returning to the idle preferences screen — used by button B.
+void returnToIdle() {
+  if (radarActive) stopRadar();
+  if (searchActive) stopSearch();
+  if (matchActive) stopMatch();
+  glowing = false;
+}
+
 void startMatch() {
   matchActive = true;
   matchDistance = 100.0;
@@ -427,7 +527,9 @@ void startMatch() {
   matchAutoAnimate = true;
   matchAnimLastFrame = millis();
   lastMatchSeen = millis();
+  searchActive = false;
   Serial.println("Match mode started — dots auto-animating");
+  refreshAdvertising();  // broadcast matchable=1 (covers M/C commands that skip search)
 }
 
 void stopMatch() {
@@ -438,10 +540,14 @@ void stopMatch() {
   display.clearDisplay();
   display.display();
   Serial.println("Match mode stopped");
+  refreshAdvertising();  // broadcast matchable=0
 }
 
 void setMatchDistance(float dist) {
-  if (!matchActive) startMatch();
+  if (!matchActive) {
+    if (searchActive) Serial.println("Matching Cue found!");
+    startMatch();
+  }
   matchAutoAnimate = false;  // real RSSI takes over, disable auto-animation
   lastMatchSeen = millis();
   matchDistance = constrain(dist, 0.0, 100.0);
@@ -470,6 +576,13 @@ void displayMatch() {
     drv.setWaveform(1, 0);
     drv.go();
     Serial.println("MATCH MOMENT");
+  }
+
+  // End the match moment after MATCH_MOMENT_DURATION, or immediately if the signal weakens
+  // (distance grows back out) — either way, drop back to the live distance dots.
+  if (matchMoment && (now - matchMomentTime > MATCH_MOMENT_DURATION || matchDistance > MATCH_RELEASE_THRESHOLD)) {
+    matchMoment = false;
+    Serial.println("Match moment ended — back to distance dots");
   }
 
   display.clearDisplay();
@@ -555,6 +668,35 @@ void displayGlow() {
   display.display();
 }
 
+// Renders a single character rotated 90° CCW (top of letter points left).
+// Uses a tiny off-screen canvas so the circle and dash are drawn separately
+// in their normal orientation.
+void drawRotatedChar(int16_t x, int16_t y, char c, uint8_t textSize) {
+  const int W = 6 * textSize;  // original glyph width  (18 px at size 3)
+  const int H = 8 * textSize;  // original glyph height (24 px at size 3)
+
+  GFXcanvas1 canvas(W, H);
+  canvas.fillScreen(0);
+  canvas.setTextSize(textSize);
+  canvas.setTextColor(1);
+  canvas.setCursor(0, 0);
+  canvas.print(c);
+
+  // Keep the rotated glyph centered on the same point as the original.
+  // After CCW rotation the bounding box becomes H wide × W tall.
+  int16_t rx = x + W / 2 - H / 2;
+  int16_t ry = y + H / 2 - W / 2;
+
+  // 90° CCW: source (cx, cy) → screen (rx + cy, ry + W-1 - cx)
+  for (int cy = 0; cy < H; cy++) {
+    for (int cx = 0; cx < W; cx++) {
+      if (canvas.getPixel(cx, cy)) {
+        display.drawPixel(rx + cy, ry + (W - 1 - cx), SH110X_WHITE);
+      }
+    }
+  }
+}
+
 void updateDisplay() {
   char label[10];
   snprintf(label, sizeof(label), "%s-%s", LANGUAGE_PREF, LANGUAGE_LEARN);
@@ -576,8 +718,20 @@ void updateDisplay() {
   display.drawCircle(circleX, circleY, circleR, SH110X_WHITE);
   display.setTextSize(3);
   display.setTextColor(SH110X_WHITE);
-  display.setCursor(startX, startY);
-  display.print(label);
+
+  int curX = startX;
+  for (int i = 0; label[i] != '\0'; i++) {
+    if (label[i] == '-') {
+      // Dash stays upright — drawn normally
+      display.setCursor(curX, startY);
+      display.print('-');
+    } else {
+      // Language letters rotated 90° CCW
+      drawRotatedChar(curX, startY, label[i], 3);
+    }
+    curX += charW;
+  }
+
   display.display();
 }
 
@@ -585,16 +739,25 @@ void startAdv(void) {
   // Advertising packet
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
   Bluefruit.Advertising.addTxPower();
-  Bluefruit.Advertising.addService(bleuart);
 
-  // Manufacturer data: OLC identifier (0xFFFF) + language code
-  // Other devices read this in their scan callback to confirm a language match
-  uint8_t mfr_data[4] = {0xFF, 0xFF, (uint8_t)LANGUAGE_PREF[0], (uint8_t)LANGUAGE_PREF[1]};
-  Bluefruit.Advertising.addData(BLE_GAP_AD_TYPE_MANUFACTURER_SPECIFIC_DATA, mfr_data, 4);
+  // Manufacturer data: OLC identifier (0xFFFF) + teach code + learn code + matchable flag.
+  // Other devices read this in their scan callback to confirm a reciprocal language match —
+  // the matchable flag lets them ignore us while we're idle, not just the other way around.
+  // Must stay in the main packet (not scan response) — peers scan passively and never
+  // request/see scan response data, so this is the only place they can read it.
+  uint8_t matchable = (searchActive || matchActive) ? 1 : 0;
+  uint8_t mfr_data[7] = {0xFF, 0xFF,
+                          (uint8_t)LANGUAGE_PREF[0],  (uint8_t)LANGUAGE_PREF[1],
+                          (uint8_t)LANGUAGE_LEARN[0], (uint8_t)LANGUAGE_LEARN[1],
+                          matchable};
+  Bluefruit.Advertising.addData(BLE_GAP_AD_TYPE_MANUFACTURER_SPECIFIC_DATA, mfr_data, 7);
 
-  // Scan response: device name (too long to fit in main adv packet)
+  // Scan response: name + service UUID — both too long to fit in the main adv packet
+  // alongside the manufacturer data (31-byte hard limit). Only phones/apps doing active
+  // scanning will see these; that's fine since peer Cue devices don't need them.
   Bluefruit.ScanResponse.addName();
-  
+  Bluefruit.ScanResponse.addService(bleuart);
+
   /* Start Advertising
    * - Enable auto advertising if disconnected
    * - Interval:  fast mode = 20 ms, slow mode = 152.5 ms

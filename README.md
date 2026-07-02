@@ -1,7 +1,7 @@
-# OLC-V1 — Open Language Circles Device Firmware
+# OLC-V2 — Open Language Circles Device Firmware
 
 Firmware for the Open Language Circles wearable device.  
-Hardware: **Adafruit Feather nRF52840** + **SH1107 OLED (128×64)** + **DRV2605L haptic motor** + 3 buttons.
+Hardware: **Adafruit Feather nRF52840** + **SH1107 OLED (128×64)** + 3 buttons.
 
 ---
 
@@ -24,7 +24,6 @@ Language is the story this device tells best: a shared tongue is one of the most
 |---|---|
 | Microcontroller | Adafruit Feather nRF52840 |
 | Display | SH1107 OLED 128×64, I2C address `0x3C` |
-| Haptic driver | DRV2605L, I2C address `0x5A` |
 | Button A | Pin 9 |
 | Button B | Pin 6 |
 | Button C | Pin 5 |
@@ -53,13 +52,13 @@ Connect with the **Bluefruit Connect** app (or any BLE UART terminal) and send:
 | `M` | Manually start match animation (demo without a second device) |
 | `X` | Stop match animation |
 | `A` | Toggle search animation |
-| `B` | Trigger double-tap vibration |
+| `B` | Stop any active animation, return to idle |
 
 ---
 
 ## Language preferences
 
-Set at the top of `OLC-V1.ino`:
+Set at the top of `OLC-V2.ino`:
 
 ```cpp
 char LANGUAGE_PREF[3]  = "DE";  // language you teach — shown with circle
@@ -85,7 +84,7 @@ Speed controlled by `RIPPLE_SPEED` in the sketch.
 ### Match animation
 Triggered automatically when another OLC device with a matching language is in Bluetooth range.  
 Two large dots appear at opposite screen edges and move toward each other as the signal gets stronger.  
-When they meet: a short double-click haptic fires and a single ring converges from the screen edge to the centre — the signal for both wearers to look up and find each other.
+When they meet: a single ring converges from the screen edge to the centre — the signal for both wearers to look up and find each other.
 
 ### Phone distance mode (Button C)
 Same two-dot animation, driven by the live RSSI of the connected phone.  
@@ -111,7 +110,6 @@ Full-screen breathing effect for 3 seconds.
 ## Libraries required
 
 - `Adafruit_SH110X`
-- `Adafruit_DRV2605`
 - `bluefruit` (Adafruit nRF52 BSP)
 - `Wire`
 
@@ -121,4 +119,4 @@ Install via Arduino Board Manager: **Adafruit nRF52** by Adafruit.
 
 ## BLE device name
 
-`Feather-Haptic` — visible in the Bluefruit Connect app scan list.
+`Cue 2` — visible in the Bluefruit Connect app scan list.
